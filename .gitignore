@@ -12,3 +12,4 @@ wheels/
 data/ 
 __pycache__/
 /data
+logs/

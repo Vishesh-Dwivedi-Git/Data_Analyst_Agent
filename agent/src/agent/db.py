@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 from agent.config import DB_PATH
+from agent.guardrails import MAX_ROWS, guarded, is_blocked_column
 
 @contextmanager
 def get_connection() -> Iterator[sqlite3.Connection]:
@@ -17,26 +18,35 @@ def get_connection() -> Iterator[sqlite3.Connection]:
 def list_tables() -> list[str]:
     with get_connection() as conn:
         rows = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+            "SELECT name FROM sqlite_master "
+            "WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
         ).fetchall()
     return [r["name"] for r in rows]
 
 def get_table_schema(table: str) -> str:
-    # Table names can't be passed as SQL parameters, so check against the real list
-    if table not in list_tables():
-        raise ValueError(f"Unknown table: {table}. Available: {', '.join(list_tables())}")
+    # Table names can't be SQL parameters, so check against the real list
+    tables = list_tables()
+    if table not in tables:
+        raise ValueError(f"Unknown table: {table}. Available: {', '.join(tables)}")
     with get_connection() as conn:
         cols = conn.execute(f'PRAGMA table_info("{table}")').fetchall()
-    col_text = ", ".join(f"{c['name']} {c['type']}" for c in cols)
-    return f"{table}({col_text})"
 
-def run_query(sql: str, max_rows: int = 50) -> list[dict[str, Any]]:
-    with get_connection() as conn:
-        rows = conn.execute(sql).fetchmany(max_rows)
-    return [dict(r) for r in rows]
+    visible = [c for c in cols if not is_blocked_column(table, c["name"])]
+    text = f"{table}({', '.join(f'{c['name']} {c['type']}' for c in visible)})"
+    hidden = len(cols) - len(visible)
+    if hidden:
+        text += f"  -- {hidden} personal-data columns hidden"
+    return text
+
+def run_query(sql: str, max_rows: int = MAX_ROWS) -> tuple[list[dict[str, Any]], bool]:
+    """Run a guarded SELECT. Returns (rows, truncated)."""
+    with get_connection() as conn, guarded(conn):
+        rows = conn.execute(sql).fetchmany(max_rows + 1)  # +1 to detect truncation
+    truncated = len(rows) > max_rows
+    return [dict(r) for r in rows[:max_rows]], truncated
 
 if __name__ == "__main__":
     print(list_tables())
-    print(get_table_schema("Invoice"))
-    print(run_query("SELECT BillingCountry, SUM(Total) AS sales FROM Invoice "
-                    "GROUP BY BillingCountry ORDER BY sales DESC", max_rows=3))
+    print(get_table_schema("Customer"))
+    rows, truncated = run_query("SELECT Name FROM Track")
+    print(len(rows), "rows, truncated:", truncated)

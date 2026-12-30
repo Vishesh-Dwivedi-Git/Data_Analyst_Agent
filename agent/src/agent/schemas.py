@@ -21,6 +21,14 @@ class AnalystAnswer(BaseModel):
         description="high = query answered it exactly; medium = needed assumptions; low = partial or uncertain."
     )
 
+
+def fallback_answer(text: str) -> AnalystAnswer:
+    """Used when the agent stops early (blocked input, call limit, step limit)."""
+    return AnalystAnswer(
+        answerable=False, sql=None, assumptions=[], answer=text, confidence="low"
+    )
+
+
 # if __name__ == "__main__":
 #     import json
 
