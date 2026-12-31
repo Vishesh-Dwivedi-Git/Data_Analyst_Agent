@@ -59,10 +59,14 @@ def check_input(state: AgentState, runtime: Runtime) -> dict | None:
     elif INJECTION.search(text):
         reason = "I can only answer questions about the music store data."
     else:
-        return None                                   # None = continue normally
+        return {"structured_response": None}   # new turn: clear last turn's answer
 
     audit_log.warning("input blocked: %r", text[:200])
-    return {"messages": [AIMessage(reason)], "jump_to": "end"}   # skip the LLM, zero tokens
+    return {
+        "messages": [AIMessage(reason)],
+        "structured_response": None,
+        "jump_to": "end",
+    } # skip the LLM, zero tokens
 
 # ── 2. Audit log: wraps every tool call ──
 @wrap_tool_call

@@ -1,4 +1,5 @@
 import logging
+import uuid
 
 from langchain.agents import create_agent
 from langgraph.errors import GraphRecursionError
@@ -10,9 +11,12 @@ from agent.prompts import SYSTEM_PROMPT
 from agent.schemas import AnalystAnswer, fallback_answer
 from agent.tools import TOOLS
 
+from langgraph.checkpoint.memory import InMemorySaver 
+
 # Each middleware hook is its own graph step, so this is only a backstop.
 # ModelCallLimitMiddleware (12 LLM calls) is the real limit.
 RECURSION_LIMIT = 100
+checkpointer=InMemorySaver()
 
 agent = create_agent(
     model=get_llm(),
@@ -20,24 +24,32 @@ agent = create_agent(
     system_prompt=SYSTEM_PROMPT,
     response_format=AnalystAnswer,
     middleware=MIDDLEWARE,
+    checkpointer=checkpointer
 )
 
-def run(question: str) -> dict:
-    """Full state: messages + structured_response. Used by evals."""
-    inputs = {"messages": [{"role": "user", "content": question}]}
-    return agent.invoke(inputs, config={"recursion_limit": RECURSION_LIMIT})
+def make_config(thread_id: str) -> dict:
+    return {"recursion_limit": RECURSION_LIMIT, "configurable": {"thread_id": thread_id}}
 
-def ask(question: str, verbose: bool = False) -> AnalystAnswer:
+def run(question: str, thread_id: str) -> dict:
+    """Full state of the thread: all messages + latest structured_response."""
+    inputs = {"messages": [{"role": "user", "content": question}]}
+    return agent.invoke(inputs, config=make_config(thread_id))
+
+def ask(question: str, thread_id: str, verbose: bool = False) -> AnalystAnswer:
     try:
-        result = run(question)
+        result = run(question, thread_id)
     except GraphRecursionError:
         return fallback_answer("Stopped: step limit reached without an answer.")
 
     if verbose:
-        for msg in result["messages"]:
+        msgs = result["messages"]
+        # The thread now holds every turn, so print only this turn (from the last question on)
+        start = max(i for i, m in enumerate(msgs) if m.type == "human")
+        for msg in msgs[start:]:
             msg.pretty_print()
-    # check_output middleware always sets this; .get is a last safety net
+
     return result.get("structured_response") or fallback_answer("No answer.")
+
 
 def print_answer(a: AnalystAnswer) -> None:
     print(f"\nAnswer:      {a.answer}")
@@ -54,22 +66,37 @@ def setup_audit_log() -> None:
         filename=log_dir / "audit.log", level=logging.INFO, encoding="utf-8",
         format="%(asctime)s %(levelname)s %(message)s",
     )
-
+def show_history(thread_id: str) -> None:
+    messages = agent.get_state(make_config(thread_id)).values.get("messages", [])
+    questions = [m.content for m in messages if m.type == "human"]
+    print(f"Thread {thread_id[:8]}: {len(messages)} messages, {len(questions)} questions")
+    for i, q in enumerate(questions, 1):
+        print(f"  {i}. {q}")
 def main() -> None:
     setup_audit_log()
-    print("Ask about the music store. 'trace' toggles the full trace, 'exit' quits.")
+    print("Commands: 'new' = new conversation, 'history', 'trace', 'exit'")
+    thread_id = str(uuid.uuid4())
     verbose = False
+
     while True:
         question = input("\nQuestion: ").strip()
         if not question:
             continue
-        if question.lower() in {"exit", "quit"}:
+        cmd = question.lower()
+        if cmd in {"exit", "quit"}:
             break
-        if question.lower() == "trace":
+        if cmd == "new":
+            thread_id = str(uuid.uuid4())
+            print(f"New conversation: {thread_id[:8]}")
+            continue
+        if cmd == "history":
+            show_history(thread_id)
+            continue
+        if cmd == "trace":
             verbose = not verbose
             print(f"Trace {'on' if verbose else 'off'}")
             continue
-        print_answer(ask(question, verbose=verbose))
+        print_answer(ask(question, thread_id, verbose=verbose))
 
 if __name__ == "__main__":
     main()
