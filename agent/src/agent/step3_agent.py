@@ -1,5 +1,6 @@
 import logging
 import uuid
+import sqlite3
 
 from langchain.agents import create_agent
 from langgraph.errors import GraphRecursionError
@@ -11,12 +12,20 @@ from agent.prompts import SYSTEM_PROMPT
 from agent.schemas import AnalystAnswer, fallback_answer
 from agent.tools import TOOLS
 
-from langgraph.checkpoint.memory import InMemorySaver 
+#from langgraph.checkpoint.memory import InMemorySaver 
+
+from langgraph.checkpoint.sqlite import SqliteSaver
+from agent.config import MEMORY_DB_PATH,ROOT
 
 # Each middleware hook is its own graph step, so this is only a backstop.
 # ModelCallLimitMiddleware (12 LLM calls) is the real limit.
 RECURSION_LIMIT = 100
-checkpointer=InMemorySaver()
+# checkpointer=InMemorySaver()
+
+MEMORY_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+memory_conn = sqlite3.connect(MEMORY_DB_PATH, check_same_thread=False)
+checkpointer = SqliteSaver(memory_conn)
+
 
 agent = create_agent(
     model=get_llm(),
@@ -26,6 +35,16 @@ agent = create_agent(
     middleware=MIDDLEWARE,
     checkpointer=checkpointer
 )
+
+def list_threads() -> list[str]:
+    """Thread IDs that have saved checkpoints, newest first."""
+    seen: list[str] = []
+    for cp in checkpointer.list(None):
+        tid = cp.config["configurable"]["thread_id"]
+        if tid not in seen:
+            seen.append(tid)
+    return seen
+
 
 def make_config(thread_id: str) -> dict:
     return {"recursion_limit": RECURSION_LIMIT, "configurable": {"thread_id": thread_id}}
@@ -74,29 +93,45 @@ def show_history(thread_id: str) -> None:
         print(f"  {i}. {q}")
 def main() -> None:
     setup_audit_log()
-    print("Commands: 'new' = new conversation, 'history', 'trace', 'exit'")
+    print("Commands: 'new', 'history', 'threads', 'resume <id>', 'trace', 'exit'")
     thread_id = str(uuid.uuid4())
     verbose = False
 
-    while True:
-        question = input("\nQuestion: ").strip()
-        if not question:
-            continue
-        cmd = question.lower()
-        if cmd in {"exit", "quit"}:
-            break
-        if cmd == "new":
-            thread_id = str(uuid.uuid4())
-            print(f"New conversation: {thread_id[:8]}")
-            continue
-        if cmd == "history":
-            show_history(thread_id)
-            continue
-        if cmd == "trace":
-            verbose = not verbose
-            print(f"Trace {'on' if verbose else 'off'}")
-            continue
-        print_answer(ask(question, thread_id, verbose=verbose))
+    try:
+        while True:
+            question = input("\nQuestion: ").strip()
+            if not question:
+                continue
+            cmd = question.lower()
+            if cmd in {"exit", "quit"}:
+                break
+            if cmd == "new":
+                thread_id = str(uuid.uuid4())
+                print(f"New conversation: {thread_id[:8]}")
+                continue
+            if cmd == "history":
+                show_history(thread_id)
+                continue
+            if cmd == "threads":
+                for tid in list_threads():
+                    print(f"  {tid[:8]}{'  <- current' if tid == thread_id else ''}")
+                continue
+            if cmd.startswith("resume "):
+                prefix = cmd.split(maxsplit=1)[1]
+                matches = [t for t in list_threads() if t.startswith(prefix)]
+                if len(matches) == 1:
+                    thread_id = matches[0]
+                    show_history(thread_id)
+                else:
+                    print(f"{len(matches)} threads match '{prefix}'. Use 'threads' to see IDs.")
+                continue
+            if cmd == "trace":
+                verbose = not verbose
+                print(f"Trace {'on' if verbose else 'off'}")
+                continue
+            print_answer(ask(question, thread_id, verbose=verbose))
+    finally:
+        memory_conn.close()
 
 if __name__ == "__main__":
     main()

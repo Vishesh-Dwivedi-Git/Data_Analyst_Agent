@@ -13,4 +13,5 @@ DB_PATH = ROOT / "data" / "chinook.db"
 BASE_URL = os.environ["base_url"]   # KeyError at startup if missing
 API_KEY = os.environ["api_key"]
 MODEL = os.getenv("MODEL", "gpt-4.1-mini")
+MEMORY_DB_PATH = ROOT / "data" / "memory.db"
 
