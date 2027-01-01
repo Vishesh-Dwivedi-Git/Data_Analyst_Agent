@@ -11,12 +11,16 @@ from agent.middleware import MIDDLEWARE
 from agent.prompts import SYSTEM_PROMPT
 from agent.schemas import AnalystAnswer, fallback_answer
 from agent.tools import TOOLS
+from langchain.agents.structured_output import StructuredOutputValidationError, ToolStrategy
 
 #from langgraph.checkpoint.memory import InMemorySaver 
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 from agent.config import MEMORY_DB_PATH,ROOT
 from langchain.agents.structured_output import ToolStrategy
+from typing import Callable
+
+from langgraph.types import Command
 
 # Each middleware hook is its own graph step, so this is only a backstop.
 # ModelCallLimitMiddleware (12 LLM calls) is the real limit.
@@ -36,6 +40,36 @@ agent = create_agent(
     middleware=MIDDLEWARE,
     checkpointer=checkpointer
 )
+def review(value: dict) -> dict:
+    """Ask the human about each paused tool call. Returns the resume payload."""
+    decisions = []
+    for req in value["action_requests"]:
+        print("\n" + "=" * 60)
+        print(req["description"])
+        print("=" * 60)
+        while True:
+            choice = input("[a]pprove / [e]dit / [r]eject: ").strip().lower()
+            if choice in {"a", "approve"}:
+                decisions.append({"type": "approve"})
+                break
+            if choice in {"e", "edit"}:
+                sql = input("New SQL (one line): ").strip()
+                if sql:
+                    decisions.append({"type": "edit",
+                                      "edited_action": {"name": req["name"], "args": {"sql": sql}}})
+                    break
+            elif choice in {"r", "reject"}:
+                reason = input("Reason (optional): ").strip()
+                decision = {"type": "reject"}
+                if reason:
+                    decision["message"] = reason
+                decisions.append(decision)
+                break
+    return {"decisions": decisions}
+
+def auto_approve(value: dict) -> dict:
+    """For evals and scripts: approve everything without asking."""
+    return {"decisions": [{"type": "approve"} for _ in value["action_requests"]]}
 
 def is_summary(m) -> bool:
     return m.additional_kwargs.get("lc_source") == "summarization"
@@ -53,16 +87,38 @@ def list_threads() -> list[str]:
 def make_config(thread_id: str) -> dict:
     return {"recursion_limit": RECURSION_LIMIT, "configurable": {"thread_id": thread_id}}
 
-def run(question: str, thread_id: str) -> dict:
-    """Full state of the thread: all messages + latest structured_response."""
-    inputs = {"messages": [{"role": "user", "content": question}]}
-    return agent.invoke(inputs, config=make_config(thread_id))
+Reviewer = Callable[[dict], dict]
 
-def ask(question: str, thread_id: str, verbose: bool = False) -> AnalystAnswer:
+def _finish(result: dict, config: dict, reviewer: Reviewer) -> dict:
+    # One pause per model turn, so keep resuming until the run completes
+    while "__interrupt__" in result:
+        value = result["__interrupt__"][0].value
+        result = agent.invoke(Command(resume=reviewer(value)), config=config)
+    return result
+
+def run(question: str, thread_id: str, reviewer: Reviewer = review) -> dict:
+    config = make_config(thread_id)
+    inputs = {"messages": [{"role": "user", "content": question}]}
+    return _finish(agent.invoke(inputs, config=config), config, reviewer)
+
+def resume_pending(thread_id: str, reviewer: Reviewer = review) -> dict | None:
+    """If the thread was left paused at a review, finish it. None if nothing is pending."""
+    config = make_config(thread_id)
+    snapshot = agent.get_state(config)
+    if not snapshot.interrupts:
+        return None
+    print("This conversation has a query waiting for your review.")
+    result = agent.invoke(Command(resume=reviewer(snapshot.interrupts[0].value)), config=config)
+    return _finish(result, config, reviewer)
+
+def ask(question: str, thread_id: str, verbose: bool = False,reviewer:Reviewer=review) -> AnalystAnswer:
     try:
-        result = run(question, thread_id)
+        result = run(question, thread_id, reviewer)
     except GraphRecursionError:
         return fallback_answer("Stopped: step limit reached without an answer.")
+    except StructuredOutputValidationError:
+        return fallback_answer("Sorry, I couldn't format an answer. Please rephrase and try again.")
+
 
     if verbose:
         msgs = result["messages"]
@@ -113,35 +169,47 @@ def main() -> None:
             if not question:
                 continue
             cmd = question.lower()
+
             if cmd in {"exit", "quit"}:
                 break
+
             if cmd == "new":
                 thread_id = str(uuid.uuid4())
                 print(f"New conversation: {thread_id[:8]}")
                 continue
+
             if cmd == "history":
                 show_history(thread_id)
                 continue
+
             if cmd == "threads":
                 for tid in list_threads():
                     print(f"  {tid[:8]}{'  <- current' if tid == thread_id else ''}")
                 continue
+
             if cmd.startswith("resume "):
                 prefix = cmd.split(maxsplit=1)[1]
                 matches = [t for t in list_threads() if t.startswith(prefix)]
                 if len(matches) == 1:
                     thread_id = matches[0]
                     show_history(thread_id)
+                    # NEW: if this thread was left paused at a SQL review, finish it first
+                    pending = resume_pending(thread_id)
+                    if pending:
+                        print_answer(pending.get("structured_response") or fallback_answer("No answer."))
                 else:
                     print(f"{len(matches)} threads match '{prefix}'. Use 'threads' to see IDs.")
                 continue
+
             if cmd == "trace":
                 verbose = not verbose
                 print(f"Trace {'on' if verbose else 'off'}")
                 continue
+
             print_answer(ask(question, thread_id, verbose=verbose))
     finally:
         memory_conn.close()
+
 
 if __name__ == "__main__":
     main()

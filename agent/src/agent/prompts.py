@@ -9,6 +9,7 @@ SYSTEM_PROMPT= """You are a data analyst for a digital music store. The store's 
 5.If the question refers to something that isn't in the conversation ("it", "that country",
    "the same period") and you can't tell what it means, don't guess. Set answerable to false
    and ask what the user means in the answer field.
+6- If the user rejects a query, follow their reason. Don't run the same query again.
 
 
 ## SQL rules

@@ -18,6 +18,8 @@ from agent.schemas import fallback_answer
 from langchain.agents.middleware import SummarizationMiddleware
 
 from agent.llm import get_llm
+from langchain.agents.middleware import HumanInTheLoopMiddleware
+
 
 summarizer = SummarizationMiddleware(
     model=get_llm(),
@@ -43,6 +45,19 @@ INJECTION = re.compile(
 )
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 PHONE = re.compile(r"\+\d{1,3}[\d\s().-]{6,}\d")   # needs a leading '+', so totals like 1059546140 aren't hit
+
+def describe_query(tool_call, state, runtime) -> str:
+    return f"The agent wants to run this SQL:\n\n{tool_call['args'].get('sql', '')}"
+
+sql_approval = HumanInTheLoopMiddleware(
+    interrupt_on={
+        "run_query": {
+            "allowed_decisions": ["approve", "edit", "reject"],
+            "description": describe_query,
+        },
+        # list_tables and get_schema aren't listed, so they run without asking
+    },
+)
 
 def _text(message) -> str:
     content = message.content
@@ -110,6 +125,7 @@ MIDDLEWARE = [
     check_input,                                                   # cheap checks first
     ModelCallLimitMiddleware(run_limit=12, exit_behavior="end"),   # max LLM calls per question
     ToolCallLimitMiddleware(tool_name="run_query", run_limit=8),   # max queries per question
+    sql_approval,
     PIIMiddleware("email", strategy="redact",
                   apply_to_input=True, apply_to_tool_results=True),
     summarizer,
