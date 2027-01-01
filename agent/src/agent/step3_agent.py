@@ -16,6 +16,7 @@ from agent.tools import TOOLS
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 from agent.config import MEMORY_DB_PATH,ROOT
+from langchain.agents.structured_output import ToolStrategy
 
 # Each middleware hook is its own graph step, so this is only a backstop.
 # ModelCallLimitMiddleware (12 LLM calls) is the real limit.
@@ -31,10 +32,13 @@ agent = create_agent(
     model=get_llm(),
     tools=TOOLS,
     system_prompt=SYSTEM_PROMPT,
-    response_format=AnalystAnswer,
+    response_format=ToolStrategy(AnalystAnswer),
     middleware=MIDDLEWARE,
     checkpointer=checkpointer
 )
+
+def is_summary(m) -> bool:
+    return m.additional_kwargs.get("lc_source") == "summarization"
 
 def list_threads() -> list[str]:
     """Thread IDs that have saved checkpoints, newest first."""
@@ -63,7 +67,8 @@ def ask(question: str, thread_id: str, verbose: bool = False) -> AnalystAnswer:
     if verbose:
         msgs = result["messages"]
         # The thread now holds every turn, so print only this turn (from the last question on)
-        start = max(i for i, m in enumerate(msgs) if m.type == "human")
+        start = max((i for i, m in enumerate(msgs) if m.type == "human" and not is_summary(m)), default=0)
+
         for msg in msgs[start:]:
             msg.pretty_print()
 
@@ -87,10 +92,15 @@ def setup_audit_log() -> None:
     )
 def show_history(thread_id: str) -> None:
     messages = agent.get_state(make_config(thread_id)).values.get("messages", [])
-    questions = [m.content for m in messages if m.type == "human"]
-    print(f"Thread {thread_id[:8]}: {len(messages)} messages, {len(questions)} questions")
+    questions = [m.content for m in messages if m.type == "human" and not is_summary(m)]
+    summaries = [m.content for m in messages if is_summary(m)]
+
+    print(f"Thread {thread_id[:8]}: {len(messages)} messages, {len(questions)} recent questions")
+    if summaries:
+        print(f"  Summary of earlier turns:\n  {summaries[-1][:400]}...")
     for i, q in enumerate(questions, 1):
         print(f"  {i}. {q}")
+
 def main() -> None:
     setup_audit_log()
     print("Commands: 'new', 'history', 'threads', 'resume <id>', 'trace', 'exit'")

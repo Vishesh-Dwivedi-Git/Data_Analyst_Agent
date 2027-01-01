@@ -15,6 +15,15 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.runtime import Runtime
 
 from agent.schemas import fallback_answer
+from langchain.agents.middleware import SummarizationMiddleware
+
+from agent.llm import get_llm
+
+summarizer = SummarizationMiddleware(
+    model=get_llm(),
+    trigger=("messages", 10),     # summarize when history passes ~6k tokens
+    keep=("messages", 12),        # always keep the latest 12 messages as they are
+)
 
 audit_log = logging.getLogger("agent.audit")
 
@@ -103,6 +112,7 @@ MIDDLEWARE = [
     ToolCallLimitMiddleware(tool_name="run_query", run_limit=8),   # max queries per question
     PIIMiddleware("email", strategy="redact",
                   apply_to_input=True, apply_to_tool_results=True),
+    summarizer,
     audit_tool_calls,
     check_output,
 ]
